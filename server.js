@@ -1,0 +1,98 @@
+import "dotenv/config";
+import express from "express";
+import cors from "cors";
+import http from "http";
+import { WebSocketServer } from "ws";
+import { requireSharedSecret } from "./middleware/auth.js";
+import {
+  startSession,
+  runAction,
+  closeSession,
+  getSession,
+  startScreencast,
+} from "./services/browserSession.js";
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// All /session/* routes require the shared secret from the main backend.
+app.use("/session", requireSharedSecret);
+
+app.get("/health", (req, res) => res.json({ ok: true }));
+
+app.post("/session/start", async (req, res) => {
+  try {
+    const session = await startSession();
+    res.json({ sessionId: session.id });
+  } catch (err) {
+    res.status(503).json({ error: err.message });
+  }
+});
+
+app.post("/session/action", async (req, res) => {
+  const { sessionId, action, params } = req.body || {};
+  if (!sessionId || !action) {
+    return res.status(400).json({ error: "sessionId and action are required" });
+  }
+  try {
+    const result = await runAction(sessionId, action, params);
+    res.json({ ok: true, result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post("/session/close", async (req, res) => {
+  const { sessionId } = req.body || {};
+  if (!sessionId) return res.status(400).json({ error: "sessionId is required" });
+  await closeSession(sessionId);
+  res.json({ ok: true });
+});
+
+const server = http.createServer(app);
+
+// WebSocket endpoint for live screencast frames:
+// ws://<host>/session/screencast?sessionId=...&secret=...
+const wss = new WebSocketServer({ server, path: "/session/screencast" });
+
+wss.on("connection", async (ws, req) => {
+  const url = new URL(req.url, "http://localhost");
+  const sessionId = url.searchParams.get("sessionId");
+  const secret = url.searchParams.get("secret");
+
+  if (secret !== process.env.SHARED_SECRET) {
+    ws.close(4001, "Unauthorized");
+    return;
+  }
+
+  const session = getSession(sessionId);
+  if (!session) {
+    ws.close(4004, "Session not found");
+    return;
+  }
+
+  session.wsClients.add(ws);
+
+  let stop;
+  try {
+    stop = await startScreencast(sessionId, (base64Jpeg) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: "frame", data: base64Jpeg }));
+      }
+    });
+  } catch (err) {
+    ws.close(4000, "Failed to start screencast");
+    return;
+  }
+
+  ws.on("close", async () => {
+    session.wsClients.delete(ws);
+    if (stop) await stop();
+  });
+});
+
+const PORT = process.env.PORT || 4001;
+server.listen(PORT, () => {
+  console.log(`Eloria Web backend listening on port ${PORT}`);
+}); 
