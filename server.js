@@ -12,15 +12,39 @@ import {
   setLocked,
   startScreencast,
 } from "./services/browserSession.js";
+import { runResearch } from "./services/research.js";
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// All /session/* routes require the shared secret from the main backend.
+// All /session/* and /research/* routes require the shared secret from the main backend.
 app.use("/session", requireSharedSecret);
+app.use("/research", requireSharedSecret);
 
 app.get("/health", (req, res) => res.json({ ok: true }));
+
+/**
+ * POST /research/run
+ * Body: { query }
+ * Independent of the live browsing session — runs its own throwaway
+ * browser (parallel crawl, up to 8 distinct-domain sources) and returns
+ * the raw per-source text. The main backend turns this into a structured
+ * report via a single Claude call (see Eloria-Trial routes/browser.js).
+ */
+app.post("/research/run", async (req, res) => {
+  const { query } = req.body || {};
+  if (!query || !query.trim()) {
+    return res.status(400).json({ error: "query is required" });
+  }
+  try {
+    const data = await runResearch(query);
+    res.json({ ok: true, ...data });
+  } catch (err) {
+    console.error("research/run error:", err);
+    res.status(502).json({ error: err.message || "Research failed." });
+  }
+});
 
 app.post("/session/start", async (req, res) => {
   try {
