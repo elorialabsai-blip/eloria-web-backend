@@ -9,7 +9,7 @@ export const DOWNLOAD_DIR = path.join(__dirname, "..", "downloads");
 
 // Only one session at a time (as planned). New /session/start requests
 // while one is active get queued (simple FIFO) instead of erroring out.
-let currentSession = null; // { id, browser, context, page, wsClients: Set, idleTimer, createdAt, locked }
+let currentSession = null; // { id, browser, context, pages: [Page], activeIndex, wsClients: Set, idleTimer, createdAt, locked, cdp, onFrame }
 const queue = [];
 
 const MAX_SESSION_IDLE_MS = Number(process.env.MAX_SESSION_IDLE_MS || 120000);
@@ -37,26 +37,50 @@ async function startNextInQueue() {
   }
 }
 
+// Returns the currently active tab (Page) for a session.
+function getActivePage(session) {
+  return session.pages[session.activeIndex];
+}
+
+function tabsSummary(session) {
+  return session.pages.map((p, i) => ({
+    index: i,
+    url: p.url(),
+    title: p._eloriaTitle || "",
+    active: i === session.activeIndex,
+  }));
+}
+
+async function refreshTabTitles(session) {
+  await Promise.all(
+    session.pages.map(async (p) => {
+      try {
+        p._eloriaTitle = await p.title();
+      } catch {
+        p._eloriaTitle = p._eloriaTitle || "";
+      }
+    })
+  );
+}
+
 async function launchSession() {
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
-
-  // Don't leave the session on a blank tab — land somewhere useful.
-  try {
-    await page.goto("https://www.google.com", { waitUntil: "domcontentloaded", timeout: 15000 });
-  } catch {}
 
   const id = makeSessionId();
   const session = {
     id,
     browser,
     context,
-    page,
+    pages: [page],
+    activeIndex: 0,
     wsClients: new Set(),
     createdAt: Date.now(),
     idleTimer: null,
     locked: false, // true while an AI agent instruction is actively running
+    cdp: null,
+    onFrame: null,
   };
 
   currentSession = session;
@@ -68,6 +92,7 @@ async function launchSession() {
   } catch {
     // non-fatal — session still usable even if default nav fails
   }
+  await refreshTabTitles(session);
 
   return session;
 }
@@ -114,7 +139,7 @@ export function setLocked(id, locked) {
 // stable data-eloria-id so the agent (or manual clicks) can target them
 // without needing pixel-perfect CSS selectors.
 async function getPageState(session) {
-  const { page } = session;
+  const page = getActivePage(session);
   const data = await page.evaluate(() => {
     function visible(el) {
       const r = el.getBoundingClientRect();
@@ -134,7 +159,50 @@ async function getPageState(session) {
     const text = document.body.innerText.slice(0, 6000);
     return { title: document.title, url: location.href, elements, text };
   });
-  return data;
+  await refreshTabTitles(session);
+  return { ...data, tabs: tabsSummary(session), activeTab: session.activeIndex };
+}
+
+// Detaches the live CDP screencast (if any) from its current target tab.
+async function detachScreencast(session) {
+  if (!session.cdp) return;
+  try {
+    await session.cdp.send("Page.stopScreencast");
+  } catch {}
+  try {
+    await session.cdp.detach();
+  } catch {}
+  session.cdp = null;
+}
+
+// Attaches a live CDP screencast to whichever tab is currently active.
+async function attachScreencast(session) {
+  const page = getActivePage(session);
+  const cdpClient = await session.context.newCDPSession(page);
+  session.cdp = cdpClient;
+
+  await cdpClient.send("Page.startScreencast", {
+    format: "jpeg",
+    quality: 60,
+    maxWidth: 1280,
+    maxHeight: 800,
+    everyNthFrame: 1,
+  });
+
+  cdpClient.on("Page.screencastFrame", async (payload) => {
+    if (session.onFrame) session.onFrame(payload.data); // base64 jpeg
+    try {
+      await cdpClient.send("Page.screencastFrameAck", { sessionId: payload.sessionId });
+    } catch {}
+  });
+}
+
+// Re-points the live screencast at the (new) active tab. No-op if nobody
+// is watching (no WS viewer attached yet).
+async function switchScreencastTarget(session) {
+  if (!session.onFrame) return;
+  await detachScreencast(session);
+  await attachScreencast(session);
 }
 
 export async function runAction(id, action, params = {}) {
@@ -147,7 +215,7 @@ export async function runAction(id, action, params = {}) {
   }
 
   resetIdleTimer(session);
-  const { page } = session;
+  const page = getActivePage(session);
 
   switch (action) {
     case "navigate":
@@ -211,6 +279,59 @@ export async function runAction(id, action, params = {}) {
       };
     }
 
+    // ── Tabs ──────────────────────────────────────────────────────
+    case "list_tabs": {
+      await refreshTabTitles(session);
+      return { tabs: tabsSummary(session), activeTab: session.activeIndex };
+    }
+
+    case "open_tab": {
+      const newPage = await session.context.newPage();
+      try {
+        await newPage.goto(params.url || DEFAULT_START_URL, { waitUntil: "domcontentloaded", timeout: 20000 });
+      } catch {}
+      session.pages.push(newPage);
+      session.activeIndex = session.pages.length - 1;
+      await switchScreencastTarget(session);
+      return getPageState(session);
+    }
+
+    case "switch_tab": {
+      const idx = Number(params.index);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= session.pages.length) {
+        throw new Error("Invalid tab index");
+      }
+      session.activeIndex = idx;
+      await switchScreencastTarget(session);
+      return getPageState(session);
+    }
+
+    case "close_tab": {
+      const idx = params.index != null ? Number(params.index) : session.activeIndex;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= session.pages.length) {
+        throw new Error("Invalid tab index");
+      }
+      const [closed] = session.pages.splice(idx, 1);
+      try {
+        await closed.close();
+      } catch {}
+      if (session.pages.length === 0) {
+        const fresh = await session.context.newPage();
+        try {
+          await fresh.goto(DEFAULT_START_URL, { waitUntil: "domcontentloaded", timeout: 20000 });
+        } catch {}
+        session.pages.push(fresh);
+        session.activeIndex = 0;
+      } else if (session.activeIndex >= session.pages.length) {
+        session.activeIndex = session.pages.length - 1;
+      } else if (idx <= session.activeIndex) {
+        session.activeIndex = Math.max(0, session.activeIndex - 1 >= idx ? session.activeIndex : session.activeIndex);
+        session.activeIndex = Math.min(session.activeIndex, session.pages.length - 1);
+      }
+      await switchScreencastTarget(session);
+      return getPageState(session);
+    }
+
     // ── Manual control (used when no AI instruction is running) ──
     case "mouse_move":
       await page.mouse.move(params.x, params.y);
@@ -249,6 +370,7 @@ export async function closeSession(id) {
   if (!session) return;
 
   if (session.idleTimer) clearTimeout(session.idleTimer);
+  await detachScreencast(session);
   for (const ws of session.wsClients) {
     try {
       ws.close();
@@ -270,34 +392,17 @@ export async function closeSession(id) {
   await startNextInQueue();
 }
 
-// Starts CDP screencast for a session and pipes frames to a callback.
-// Returns a stop() function.
+// Starts CDP screencast for a session (following whichever tab is active)
+// and pipes frames to a callback. Returns a stop() function.
 export async function startScreencast(id, onFrame) {
   const session = getSession(id);
   if (!session) throw new Error("Session not found or expired");
 
-  const cdpClient = await session.context.newCDPSession(session.page);
-  await cdpClient.send("Page.startScreencast", {
-    format: "jpeg",
-    quality: 60,
-    maxWidth: 1280,
-    maxHeight: 800,
-    everyNthFrame: 1,
-  });
-
-  cdpClient.on("Page.screencastFrame", async (payload) => {
-    onFrame(payload.data); // base64 jpeg
-    try {
-      await cdpClient.send("Page.screencastFrameAck", { sessionId: payload.sessionId });
-    } catch {}
-  });
+  session.onFrame = onFrame;
+  await attachScreencast(session);
 
   return async () => {
-    try {
-      await cdpClient.send("Page.stopScreencast");
-    } catch {}
-    try {
-      await cdpClient.detach();
-    } catch {}
+    session.onFrame = null;
+    await detachScreencast(session);
   };
 }

@@ -9,6 +9,7 @@ import {
   runAction,
   closeSession,
   getSession,
+  setLocked,
   startScreencast,
 } from "./services/browserSession.js";
 
@@ -38,6 +39,19 @@ app.post("/session/action", async (req, res) => {
   try {
     const result = await runAction(sessionId, action, params);
     res.json({ ok: true, result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Marks the session as busy (AI agent running) or free (manual control
+// allowed again). Used by the main backend around each agent turn.
+app.post("/session/lock", async (req, res) => {
+  const { sessionId, locked } = req.body || {};
+  if (!sessionId) return res.status(400).json({ error: "sessionId is required" });
+  try {
+    const result = setLocked(sessionId, !!locked);
+    res.json({ ok: true, ...result });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -95,4 +109,4 @@ wss.on("connection", async (ws, req) => {
 const PORT = process.env.PORT || 4001;
 server.listen(PORT, () => {
   console.log(`Eloria Web backend listening on port ${PORT}`);
-}); 
+});
